@@ -1,0 +1,12 @@
+ros_robot_policy_runner:
+  ros__parameters:
+    type: "grpc_policy_client"
+    wait_for_server: True
+    # server_uri: "localhost:50051"
+    server_uri: "0.0.0.0:50051"
+    # TODO(mark.zolotas): find a better way to prompt the policy while considering
+    # the future where a runtime publisher might be responsible for this
+    # Grab language instructions from this file (if using a language-condition policy):
+    # https://github.com/TRI-ML/vla_foundry_internal/blob/main/vla_foundry/config_presets/data/unitree_g1/g1_language_annotations.yaml
+    language_instruction: "place the cube in the hand"
+    # language_instruction: "stack a green block on the top of a blue block, and stack a red block on the top of the green block"

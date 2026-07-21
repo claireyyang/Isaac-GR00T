@@ -1,0 +1,112 @@
+# Copy this file, edit the copy, and pass it to launch_procman.py.
+
+# operator: "Test Operator"
+# operator: "Mariah Smith-Jones"
+# operator: "Mark Zolotas"
+# operator: "Maya Angeles"
+# operator: "Naveen Kuppuswamy"
+# operator: "Nobuyuki Matsuno"
+# operator: "Owen Pfannenstiehl"
+# operator: "Samuel Shereda"
+operator: "JD Elliott"
+
+# skill: test_skill
+# skill: stack_cubes_ordered
+# skill: move_block_on_plate
+# skill: move_block_on_plate_simplistic
+# skill: wipe_a_table
+# skill: place_cube_in_hand
+# skill: hand_over_flowers
+skill: pack_bin
+
+# [optional]
+# table_height_m: 0.75
+
+# robot: test_robot
+# robot: unknown
+# robot: g1_sim
+# robot: g1_1
+# robot: g1_2
+# robot: g1_3
+# robot: g1_4
+robot: g1_5
+
+# Only used for G1 HW.
+g1_nic: eno1np0 # anchovy / milton
+# g1_nic: eno2np1  # butler
+# g1_nic: enp1s0f1  # eel
+
+domain: real
+# domain: sim
+# domain: sim_mujoco
+
+# built_in_controller: unknown
+# built_in_controller: sim
+# built_in_controller: debug_mode
+# built_in_controller: main_operation_control_1dof
+built_in_controller: main_operation_control_1dof_with_waist_fastener
+# built_in_controller: main_operation_control_3dof
+
+# topics_requirement_target: real_hw_realsense
+topics_requirement_target: real_hw_zed
+# topics_requirement_target: real_hw_zed_rollout
+# topics_requirement_target: real_hw_wb_twist2_neck
+# topics_requirement_target: real_hw_wb_no_neck
+# topics_requirement_target: sim
+# topics_requirement_target: loopback
+# topics_requirement_target: test
+
+# RL controller for whole-body mode (real_hw_wb_*).
+# Ignored when topics_requirement_target is not a whole-body target.
+rl_controller_name: sonic
+# rl_controller_name: twist2
+
+# teleop_or_rollout: teleop
+teleop_or_rollout: rollout
+
+# teleop_type: unknown
+# teleop_type: spacemouse
+# teleop_type: hand_retargeting_fk
+# teleop_type: hand_retargeting_dex
+teleop_type: psvr
+# teleop_type: mocopi_psvr
+# teleop_type: pico
+
+record_root_dir: ~/demonstrator_recordings
+
+# corral: test
+# corral: sim
+# corral: corral1
+corral: corral2
+# corral: corral3
+# corral: arena0
+
+# Will be written in info.yaml in episode directory.
+# TODO(nobuyukimatsuno): Support per-episode notes.
+session_note: None
+
+# Set your own values for local development. Note that 0 is always used for G1 HW.
+# https: //docs.google.com/spreadsheets/d/1gygLF7domFHrVeqGYcqB7ono5RZ6rvf_njjqZOJWHWs/edit?usp=sharing
+# If using a real robot, this value won't be used.
+ros_domain_id: 3
+
+# Set your own values to avoid conflict in Procman. e.g., 1, 2, etc.
+# See https: //docs.google.com/spreadsheets/d/1gygLF7domFHrVeqGYcqB7ono5RZ6rvf_njjqZOJWHWs/edit?usp=sharing
+lcm_default_url_last_octet: 3
+
+# This is necessary for the data collection in HW.
+# It is the same one as Puget on the robot stations.
+reolink_password: robot-lab
+
+# [Optional] Required if teleop_or_rollout is "rollout".
+vla_foundry_inference_config:
+  vla_foundry_directory: /home/robot-lab/souju/vla_foundry_internal
+  checkpoint_directory: s3://claireyang/gr00t_finetuning/sagemaker/claire-yang/gr00t-finetune/claire-yang-gr00t-finetune-2026-07-20-13-21-16-390/checkpoint/checkpoint-10000/
+  server_num_flow_steps: 8
+  server_open_loop_steps: 24
+  interface: grpc
+
+# The target number for episodes to collect. If 0, ignored.
+n_episodes: 0
+# If true, a dialog to input episode note will be shown at the end of each episode.
+enable_episode_note_dialog: false
