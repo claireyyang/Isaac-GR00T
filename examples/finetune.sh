@@ -5,6 +5,7 @@ set -x -euo pipefail
 NUM_GPUS="${NUM_GPUS:-1}"
 MASTER_PORT="${MASTER_PORT:-29500}"
 SAVE_STEPS="${SAVE_STEPS:-1000}"
+SAVE_TOTAL_LIMIT="${SAVE_TOTAL_LIMIT:-5}"
 MAX_STEPS="${MAX_STEPS:-10000}"
 USE_WANDB="${USE_WANDB:-1}"
 DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-4}"
@@ -13,6 +14,12 @@ SHARD_SIZE="${SHARD_SIZE:-1024}"
 NUM_SHARDS_PER_EPOCH="${NUM_SHARDS_PER_EPOCH:-100000}"
 EPISODE_SAMPLING_RATE="${EPISODE_SAMPLING_RATE:-0.1}"
 DS_WEIGHTS_ALPHA="${DS_WEIGHTS_ALPHA:-}"
+# Style conditioning. STYLE_DIM=0 trains a stock N1.7 and adds no flags at all, so the
+# default launch command is unchanged.
+STYLE_DIM="${STYLE_DIM:-0}"
+STYLE_INJECT_MODE="${STYLE_INJECT_MODE:-both}"
+STYLE_DROPOUT_PROB="${STYLE_DROPOUT_PROB:-0.1}"
+STYLE_AUX_LOSS_WEIGHT="${STYLE_AUX_LOSS_WEIGHT:-0.1}"
 
 BASE_MODEL_PATH=""
 DATASET_PATH=""
@@ -43,6 +50,8 @@ Usage: bash examples/finetune.sh \
   [--crop-fraction <fraction>] \
   [--letter-box-transform] \
   [--ds-weights-alpha <value>] \
+  [--style-dim <n>] [--style-inject-mode adaln|token|both] \
+  [--style-dropout-prob <p>] [--style-aux-loss-weight <w>] \
   [--save-only-model] \
   [--resume-from-checkpoint] \
   [-- <extra launch_finetune.py args>...]
@@ -107,6 +116,22 @@ while [ "$#" -gt 0 ]; do
             DS_WEIGHTS_ALPHA="$2"
             shift 2
             ;;
+        --style-dim)
+            STYLE_DIM="$2"
+            shift 2
+            ;;
+        --style-inject-mode)
+            STYLE_INJECT_MODE="$2"
+            shift 2
+            ;;
+        --style-dropout-prob)
+            STYLE_DROPOUT_PROB="$2"
+            shift 2
+            ;;
+        --style-aux-loss-weight)
+            STYLE_AUX_LOSS_WEIGHT="$2"
+            shift 2
+            ;;
         --save-only-model)
             SAVE_ONLY_MODEL=1
             shift
@@ -153,7 +178,7 @@ LAUNCH_CMD=(
     --num_gpus "$NUM_GPUS"
     --output_dir "$OUTPUT_DIR"
     --save_steps "$SAVE_STEPS"
-    --save_total_limit 5
+    --save_total_limit "$SAVE_TOTAL_LIMIT"
     --max_steps "$MAX_STEPS"
     --warmup_ratio 0.05
     --weight_decay 1e-5
@@ -178,6 +203,14 @@ fi
 
 if [ -n "$STATE_DROPOUT_PROB" ]; then
     LAUNCH_CMD+=(--state_dropout_prob "$STATE_DROPOUT_PROB")
+fi
+if [ "$STYLE_DIM" != "0" ]; then
+    LAUNCH_CMD+=(
+        --style_dim "$STYLE_DIM"
+        --style_inject_mode "$STYLE_INJECT_MODE"
+        --style_dropout_prob "$STYLE_DROPOUT_PROB"
+        --style_aux_loss_weight "$STYLE_AUX_LOSS_WEIGHT"
+    )
 fi
 if [ -n "$COLOR_JITTER_PARAMS" ]; then
     read -r -a COLOR_JITTER_ARGS <<< "$COLOR_JITTER_PARAMS"

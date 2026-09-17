@@ -56,13 +56,20 @@ LEROBOT_MODALITY_FILENAME = "modality.json"
 LEROBOT_STATS_FILE_NAME = "stats.json"
 LEROBOT_RELATIVE_STATS_FILE_NAME = "relative_stats.json"
 
-ALLOWED_MODALITIES = ["video", "state", "action", "language", "mask"]
+ALLOWED_MODALITIES = ["video", "state", "action", "language", "mask", "style"]
 DEFAULT_COLUMN_NAMES = {
     "state": "observation.state",
     "action": "action",
 }
 
 LANG_KEYS = ["task", "sub_task"]
+
+# Style conditioning keys. Like LANG_KEYS these live in episodes.jsonl rather than in the
+# per-frame parquet, because they label the whole demonstration; they are broadcast to a
+# constant column per episode. Widths must match the model's `style_dim`.
+STYLE_KEYS = ["hand", "speed"]
+STYLE_KEY_WIDTHS = {"hand": 2, "speed": 1}
+STYLE_SCHEMA_VERSION = 1
 
 
 def _rec_defaultdict() -> defaultdict:
@@ -562,6 +569,58 @@ class LeRobotEpisodeLoader:
             raise ValueError(f"Language key {lang_key} not supported")
         return new_languages
 
+    def create_style_from_meta(
+        self, episode_meta: dict, nframes: int, style_keys: list[str]
+    ) -> dict[str, list[np.ndarray]]:
+        """Build per-frame style columns from episode-level metadata in episodes.jsonl.
+
+        Style labels describe *how* the whole demonstration was executed, so each value is
+        constant across the episode and simply broadcast to `nframes` rows -- the same
+        treatment `create_language_from_meta` gives the `task` key.
+
+        Supported keys:
+            hand  -> one-hot(2) over `style_hand` (0=LEFT, 1=RIGHT)
+            speed -> `style_speed_norm`, a z-score fit once by the upstream extractor and
+                     persisted in meta/style_stats.json. Passed through verbatim: it is
+                     already dimensionless and must never be re-normalized here.
+        """
+        episode_index = episode_meta.get("episode_index")
+        schema_version = episode_meta.get("style_schema_version")
+        if schema_version != STYLE_SCHEMA_VERSION:
+            raise ValueError(
+                f"Episode {episode_index} has style_schema_version={schema_version!r}, "
+                f"expected {STYLE_SCHEMA_VERSION}. The style label layout changed; update "
+                "create_style_from_meta before training on this dataset."
+            )
+        if not episode_meta.get("style_valid", False):
+            raise ValueError(
+                f"Episode {episode_index} has style_valid=False. Filter invalid episodes out "
+                "of the dataset before training rather than conditioning on a bad label."
+            )
+
+        style_data: dict[str, list[np.ndarray]] = {}
+        for key in style_keys:
+            if key == "hand":
+                hand = episode_meta["style_hand"]
+                if hand not in (0, 1):
+                    raise ValueError(
+                        f"Episode {episode_index} has style_hand={hand!r}, expected 0 (LEFT) or 1 (RIGHT)"
+                    )
+                value = np.zeros(STYLE_KEY_WIDTHS["hand"], dtype=np.float32)
+                value[hand] = 1.0
+            elif key == "speed":
+                value = np.asarray([episode_meta["style_speed_norm"]], dtype=np.float32)
+            else:
+                raise ValueError(
+                    f"Style key {key!r} not supported; expected one of {STYLE_KEYS}"
+                )
+            if not np.all(np.isfinite(value)):
+                raise ValueError(
+                    f"Episode {episode_index} has non-finite style value for {key!r}: {value}"
+                )
+            style_data[key] = [value] * nframes
+        return style_data
+
     def __getitem__(self, idx: int) -> pd.DataFrame:
         """
         Load complete episode data as a processed DataFrame.
@@ -595,6 +654,14 @@ class LeRobotEpisodeLoader:
             if lang_key in LANG_KEYS:
                 new_languages = self.create_language_from_meta(episode_meta, len(df), lang_key)
                 df["language." + lang_key] = new_languages
+
+        # Style is episode-level metadata (episodes.jsonl), like the `task` language key,
+        # so it is broadcast to a constant column rather than read from the parquet.
+        if "style" in self.modality_configs:
+            style_keys = self.modality_configs["style"].modality_keys
+            style_data = self.create_style_from_meta(episode_meta, len(df), style_keys)
+            for style_key, values in style_data.items():
+                df["style." + style_key] = values
 
         # Use actual dataframe length (might be less than nominal)
         actual_length = min(len(df), nominal_length)

@@ -42,12 +42,12 @@ These are the values that differ from the checked-in defaults; all live in
 
 | Knob | Where | Change from the checked-in default |
 | ---- | ----- | ---------------------------------- |
-| **IAM execution role ARN** | `launch_sagemaker.py` → `roles["us-east-1"]` | pre-set to `arn:aws:iam::124224456861:role/service-role/SageMaker-SageMakerAllAccess` (the batch_test role in TRI account 124224456861) |
-| **ECR image URI** | `launch_sagemaker.py` → `IMAGE` | pre-set to `124224456861.dkr.ecr.us-east-1.amazonaws.com/claireyang/gr00t:latest` (or pass `--build-image`) |
-| **S3 dataset path** | `--s3-dataset` (mounted at `/opt/ml/input/data/training`) | `s3://claireyang/gr00t_lerobot_datasets/place_cube_in_hand/...` — must point at the LeRobot **root** (the dir holding `meta/ data/ videos/`) |
-| **S3 output / remote-sync** | `--s3-remote-sync` (or `S3_REMOTE_SYNC` env) | your bucket; drives `output_path` + `checkpoint_s3_uri` |
+| **IAM execution role ARN** | `launch_sagemaker.py` → `roles["us-west-2"]` | pre-set to `arn:aws:iam::141701954645:role/CAM-Robotics-Sagemaker-role-us-west-2` (shared-compute). `roles["us-east-1"]` still holds the legacy 124224456861 role |
+| **ECR image URI** | `launch_sagemaker.py` → `IMAGE` | pre-set to `141701954645.dkr.ecr.us-west-2.amazonaws.com/claireyang-gr00t:latest` (or pass `--build-image`). Keep it in the **same account as the execution role** — cross-account pulls need an identity-policy grant too |
+| **S3 dataset path** | `--s3-dataset` (mounted at `/opt/ml/input/data/training`) | `s3://claire-yang-us-west-2/gr00t_lerobot_datasets/lerobot_style/` — must point at the LeRobot **root** (the dir holding `meta/ data/ videos/`) |
+| **S3 output / remote-sync** | `--s3-remote-sync` (or `S3_REMOTE_SYNC` env) | `s3://claire-yang-us-west-2/gr00t_finetuning/`; drives `output_path` + `checkpoint_s3_uri`. Bucket must be in `us-west-2` **and** readable by the *execution role* — see `scripts/sagemaker/README.md` |
 | **HF token** | `HF_TOKEN` env var (injected into the container) | **required** — pre-accept the gated `nvidia/Cosmos-Reason2-2B` license on HuggingFace first |
-| **Instance type** | `--instance-type` / `INSTANCE_MAPPER` | `p4de` (A100 80GB × 8) is a good default; full finetune needs >22 GB/GPU |
-| **Submit mode** | `--submit-mode` | `fit` (default; direct to SageMaker). Account 124224456861 has no `SAGEMAKER_TRAINING` Batch queue, so `queue` mode is not usable there |
+| **Instance type** | `--instance-type` / `INSTANCE_MAPPER` | `p5` (H100 80GB × 8) is the wrapper default; full finetune needs >22 GB/GPU |
+| **Submit mode** | `--submit-mode` | `queue` (default; the CAM Batch Fair-Share queue, set `BATCH_QUEUE_NAME`). `fit` is only for accounts with no `SAGEMAKER_TRAINING` queue, e.g. the legacy 124224456861 |
 | **`tri.project` / owner tag** | estimator `tags` | `MM:PJ-0077` / `{user}@tri.global` → your project code + email |
 | **Hyperparameters** | `--max-steps`, `--save-steps`, `--global-batch-size`, `--episode-sampling-rate`, `--use-wandb`, `--dataloader-num-workers`, `--embodiment-tag`, `--modality-config-path`, `--letter-box-transform` | the finetune settings |

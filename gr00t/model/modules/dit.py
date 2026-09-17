@@ -296,9 +296,14 @@ class DiT(ModelMixin, ConfigMixin):
         timestep: Optional[torch.LongTensor] = None,
         encoder_attention_mask: Optional[torch.Tensor] = None,
         return_all_hidden_states: bool = False,
+        extra_temb: Optional[torch.Tensor] = None,
     ):
         # Encode timesteps
         temb = self.timestep_encoder(timestep)
+        # Additional global conditioning (e.g. a style embedding), added to the timestep
+        # embedding so it reaches every block's AdaLN and the output shift/scale below.
+        if extra_temb is not None:
+            temb = temb + extra_temb.to(dtype=temb.dtype)
 
         # Process through transformer blocks - single pass through the blocks
         hidden_states = hidden_states.contiguous()
@@ -355,11 +360,16 @@ class AlternateVLDiT(DiT):
         return_all_hidden_states: bool = False,
         image_mask: Optional[torch.Tensor] = None,
         backbone_attention_mask: Optional[torch.Tensor] = None,
+        extra_temb: Optional[torch.Tensor] = None,
     ):
         assert image_mask is not None, "Image mask is required"
 
         # Encode timesteps
         temb = self.timestep_encoder(timestep)
+        # Additional global conditioning (e.g. a style embedding), added to the timestep
+        # embedding so it reaches every block's AdaLN and the output shift/scale below.
+        if extra_temb is not None:
+            temb = temb + extra_temb.to(dtype=temb.dtype)
 
         # Process through transformer blocks - single pass through the blocks
         hidden_states = hidden_states.contiguous()

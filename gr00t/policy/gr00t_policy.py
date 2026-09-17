@@ -27,6 +27,7 @@ import numpy as np
 import torch
 from transformers import AutoModel, AutoProcessor
 
+from gr00t.data.dataset.lerobot_episode_loader import STYLE_KEY_WIDTHS
 from gr00t.data.embodiment_tags import FINETUNE_ONLY_TAGS, POSTTRAIN_TAGS, EmbodimentTag
 from gr00t.data.interfaces import BaseProcessor
 from gr00t.data.types import MessageType, ModalityConfig, VLAStepData
@@ -194,6 +195,10 @@ class Gr00tPolicy(BasePolicy):
                 "state": {k: v[i] for k, v in value["state"].items()},
                 "language": {k: v[i] for k, v in value["language"].items()},
             }
+            # Style conditioning is optional: a (B, style_dim) array of the gesture-derived
+            # style vector, one row per environment.
+            if value.get("style") is not None:
+                unbatched_value["style"] = value["style"][i]
             unbatched_obs.append(unbatched_value)
         return unbatched_obs
 
@@ -201,18 +206,42 @@ class Gr00tPolicy(BasePolicy):
         """Convert a single observation into a VLAStepData object for processing.
 
         Args:
-            observation: Single observation dict with video, state, and language
+            observation: Single observation dict with video, state, and language, plus an
+                optional "style" entry (style_dim,) for style-conditioned checkpoints.
 
         Returns:
             VLAStepData object ready for processor input
         """
+        style = observation.get("style")
+        if style is not None:
+            # The processor expects the per-key dict shape the dataset produces, i.e.
+            # {key: (T, d)}. Style is constant in time, so T == 1. Splitting a flat vector
+            # by key here keeps a single code path in the processor for train and inference.
+            style = self._split_style_vector(style)
         return VLAStepData(
             images=observation["video"],
             states=observation["state"],
             actions={},  # No ground truth actions during inference
             text=observation["language"][self.language_key][0],
             embodiment=self.embodiment_tag,
+            style=style,
         )
+
+    def _split_style_vector(self, style: Any) -> dict[str, np.ndarray]:
+        """Split a flat (style_dim,) style vector into the processor's per-key dict."""
+        style = np.asarray(style, dtype=np.float32).reshape(-1)
+        style_keys = list(getattr(self.processor, "style_keys", []) or [])
+        widths = [STYLE_KEY_WIDTHS[key] for key in style_keys]
+        if sum(widths) != style.shape[0]:
+            raise ValueError(
+                f"style vector of width {style.shape[0]} does not match processor style_keys "
+                f"{style_keys} (expected width {sum(widths)})"
+            )
+        out, offset = {}, 0
+        for key, width in zip(style_keys, widths):
+            out[key] = style[offset : offset + width][None]  # (1, width)
+            offset += width
+        return out
 
     def check_observation(self, observation: dict[str, Any]) -> None:
         """Validate that the observation has the correct structure and types.
@@ -377,6 +406,28 @@ class Gr00tPolicy(BasePolicy):
                     f"Language batch item must be a string. Got {type(batch_item[0])}"
                 )
 
+        # ===== STYLE VALIDATION =====
+        # Optional: only style-conditioned checkpoints consume it, and only when the caller
+        # supplies it. A flat (B, style_dim) array, or (B, T, style_dim) with style constant
+        # in time.
+        style_dim = getattr(self.processor, "style_dim", 0)
+        if observation.get("style") is not None:
+            batched_style = np.asarray(observation["style"])
+            assert style_dim > 0, (
+                "Observation contains a 'style' key but this checkpoint's processor has "
+                "style_dim=0, i.e. it was not trained with style conditioning."
+            )
+            assert batched_style.ndim in (2, 3), (
+                f"Style must have shape (B, style_dim) or (B, T, style_dim), got {batched_style.shape}"
+            )
+            assert batched_style.shape[0] == bs, (
+                f"Style must have batch size {bs}. Got {batched_style.shape[0]}"
+            )
+            assert batched_style.shape[-1] == style_dim, (
+                f"Style width must be {style_dim}. Got {batched_style.shape[-1]}"
+            )
+            assert np.all(np.isfinite(batched_style)), "Style must be finite"
+
     def _get_action(
         self, observation: dict[str, Any], options: dict[str, Any] | None = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -391,7 +442,9 @@ class Gr00tPolicy(BasePolicy):
 
         Args:
             observation: Batched observation dictionary
-            options: Optional parameters (currently unused)
+            options: Optional inference parameters forwarded to the action head, e.g.
+                "style_guidance_scale" (classifier-free guidance weight on the style
+                conditioning) and the RTC inpainting keys.
 
         Returns:
             Tuple of (actions_dict, info_dict)
@@ -414,7 +467,7 @@ class Gr00tPolicy(BasePolicy):
 
         # Step 4: Run model inference to predict actions
         with torch.inference_mode():
-            model_pred = self.model.get_action(**collated_inputs)
+            model_pred = self.model.get_action(**collated_inputs, options=options)
         normalized_action = model_pred["action_pred"].float()
 
         # Step 5: Decode actions from normalized space back to physical units

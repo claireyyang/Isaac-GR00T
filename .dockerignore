@@ -1,16 +1,26 @@
 # Exclude large and unnecessary files from the Docker build context.
-# Used when building Orin/Thor/Spark images with the repo root as build context.
+# Used when building Orin/Thor/Spark images with the repo root as build context,
+# and by docker/Dockerfile.sagemaker, which does `COPY . /opt/gr00t/` -- anything
+# reaching the context there is baked into the image AND pushed to ECR.
+#
+# NOTE: bare patterns like `*.safetensors` match ONLY at the context root; nested
+# paths need a `**/` prefix. Weight files live inside checkpoint subdirectories, so
+# the recursive forms below are the ones that actually do the work.
 checkpoints/
+finetuned_gr00t/
 demo_data/
-*.safetensors
-*.bin
-*.onnx
-*.trt
+**/*.safetensors
+**/*.bin
+**/*.onnx
+**/*.trt
+**/*.pt
+**/*.pth
+**/*.ckpt
 .git/
 .venv/
-__pycache__/
-*.pyc
-*.egg-info/
+**/__pycache__/
+**/*.pyc
+**/*.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

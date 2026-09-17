@@ -68,6 +68,10 @@ class VLAStepData:
         EmbodimentTag.NEW_EMBODIMENT
     )  # Optional embodiment tag for cross-embodiment training
     is_demonstration: bool = False  # Whether the step is a demonstration. If True, no loss should be computed for this step.
+    # Episode-level style conditioning, e.g. {"hand": (1, 2), "speed": (1, 1)}. Constant
+    # within an episode: these are motion-quality labels of the whole demonstration, not
+    # per-frame observations. None when the dataset declares no "style" modality.
+    style: dict[str, np.ndarray] | None = None
 
     # Flexible metadata that can be extended by users
     metadata: dict[str, Any] = field(default_factory=dict)

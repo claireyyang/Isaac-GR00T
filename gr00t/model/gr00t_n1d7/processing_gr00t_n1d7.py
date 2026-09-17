@@ -33,6 +33,7 @@ from transformers.feature_extraction_utils import BatchFeature
 from transformers.utils import cached_file
 
 from gr00t.configs.data.embodiment_configs import ModalityConfig
+from gr00t.data.dataset.lerobot_episode_loader import STYLE_KEYS
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.interfaces import BaseProcessor
 from gr00t.data.state_action.state_action_processor import StateActionProcessor
@@ -244,6 +245,9 @@ class Gr00tN1d7Processor(BaseProcessor):
         # Normalization
         use_mean_std: bool = False,
         letter_box_transform: bool = False,
+        # Style conditioning
+        style_dim: int = 0,
+        style_keys: list[str] | None = None,
     ):
         self.modality_configs = parse_modality_configs(modality_configs)
 
@@ -270,6 +274,11 @@ class Gr00tN1d7Processor(BaseProcessor):
         self.state_dropout_prob = state_dropout_prob
 
         self.letter_box_transform = letter_box_transform
+
+        # Style conditioning settings. style_dim == 0 disables the feature entirely: no
+        # "style" key is emitted and the model builds no style modules.
+        self.style_dim = style_dim
+        self.style_keys = list(style_keys) if style_keys else list(STYLE_KEYS)
 
         # Save VLM settings
         self.formalize_language = formalize_language
@@ -541,6 +550,23 @@ class Gr00tN1d7Processor(BaseProcessor):
             action_mask[:, :action_horizon] = 1.0
         transformed_observation["action_mask"] = action_mask
 
+        # Style conditioning: (B, style_dim). Mirrors the __call__ path -- keep the two in
+        # sync or training and inference diverge silently. Absent style is not an error
+        # here (unlike training): the caller may want the unconditional branch, which the
+        # action head reaches via the learned null embedding, not via a zero vector.
+        if self.style_dim > 0 and observation.get("style") is not None:
+            style = observation["style"]
+            style = (
+                torch.from_numpy(style) if isinstance(style, np.ndarray) else style
+            ).to(torch.float32)
+            # Accept (B, style_dim) or (B, T, style_dim); style is constant in time.
+            if style.ndim == 3:
+                style = style[:, 0]
+            assert style.shape == (B, self.style_dim), (
+                f"style must be (B, {self.style_dim}) or (B, T, {self.style_dim}), got {tuple(style.shape)}"
+            )
+            transformed_observation["style"] = style
+
         return BatchFeature(transformed_observation)
 
     def _apply_vlm_processing(self, images: np.ndarray, language: str) -> BatchFeature:
@@ -699,7 +725,43 @@ class Gr00tN1d7Processor(BaseProcessor):
         if action_mask is not None:
             transformed_inputs["action_mask"] = action_mask
         transformed_inputs["embodiment_id"] = self.embodiment_id_mapping[embodiment_tag.value]
+        if self.style_dim > 0:
+            transformed_inputs["style"] = self._build_style_vector(content.style)
         return transformed_inputs
+
+    def _build_style_vector(self, style_data: dict[str, np.ndarray] | None) -> np.ndarray:
+        """Flatten the per-episode style dict into a fixed-width float32 vector.
+
+        `style_data` values are (T, d) with T == 1 (the style modality uses
+        delta_indices=[0]); the single timestep is taken because style is constant within
+        an episode. Concatenation follows `self.style_keys` order -- that ordering is part
+        of the trained model's contract, so it is validated rather than inferred.
+
+        The vector is deliberately *not* normalized: `speed` is already a z-score fit once
+        by the upstream extractor and persisted in the dataset's meta/style_stats.json.
+        """
+        if style_data is None:
+            raise ValueError(
+                f"style_dim={self.style_dim} but this sample carries no style data. Either "
+                "declare a 'style' ModalityConfig for this embodiment (see "
+                "examples/G1Dex3/g1_dex3_style_modality_config.py) or set style_dim=0. For "
+                "co-training a style dataset with style-less ones, this is where a "
+                "per-sample style_valid mask would go."
+            )
+        missing = [key for key in self.style_keys if key not in style_data]
+        if missing:
+            raise ValueError(
+                f"style keys {missing} missing from sample; got {sorted(style_data)}. "
+                f"The 'style' ModalityConfig modality_keys must cover {self.style_keys}."
+            )
+        parts = [np.asarray(style_data[key], dtype=np.float32).reshape(-1) for key in self.style_keys]
+        style = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+        if style.shape[0] != self.style_dim:
+            raise ValueError(
+                f"style vector width {style.shape[0]} (from keys {self.style_keys}) does not "
+                f"match style_dim={self.style_dim}"
+            )
+        return style
 
     def _get_vlm_inputs(
         self,
@@ -791,6 +853,9 @@ class Gr00tN1d7Processor(BaseProcessor):
                 # State augmentation
                 "exclude_state": self.exclude_state,
                 "state_dropout_prob": self.state_dropout_prob,
+                # Style conditioning
+                "style_dim": self.style_dim,
+                "style_keys": self.style_keys,
             },
         }
         with open(main_config_file, "w") as f:
@@ -886,6 +951,12 @@ class Gr00tN1d7Processor(BaseProcessor):
                 # this the override is silently dropped and the per-view image
                 # stack raises a size-mismatch RuntimeError.
                 "letter_box_transform",
+                # Needed so a base checkpoint (which serializes style_dim=0) can be
+                # finetuned with style conditioning turned on; without these the override
+                # is dropped and the processor emits no "style" key, so the action head
+                # would silently train its style modules on nothing.
+                "style_dim",
+                "style_keys",
             ]
             for key in override_keys:
                 if key in kwargs:

@@ -47,7 +47,7 @@ def extract_step_data(
                 raise KeyError(
                     f"{modality}.{key} not found in episode data, available keys: {episode_data.columns}"
                 )
-            if modality in ["state", "action"]:
+            if modality in ["state", "action", "style"]:
                 # Stack arrays for numerical modalities
                 step_data[modality][key] = np.vstack(
                     [
@@ -65,6 +65,7 @@ def extract_step_data(
     state_data = step_data.get("state", {})
     action_data = step_data.get("action", {})
     language_data = step_data.get("language", {})
+    style_data = step_data.get("style", {})
     assert len(language_data) == 1, f"Expected 1 language, got {len(language_data)}"
     text = language_data[list(language_data.keys())[0]][0]
 
@@ -75,6 +76,7 @@ def extract_step_data(
         actions=action_data,
         text=text,
         embodiment=embodiment_tag,
+        style=style_data if style_data else None,
     )
     return vla_step_data
 

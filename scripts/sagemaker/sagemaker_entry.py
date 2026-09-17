@@ -42,8 +42,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dataset-subdir",
         default="",
-        help="Optional path under the mounted training channel that holds the "
-        "LeRobot dataset root (leave empty if the channel root IS the dataset).",
+        help="Optional path(s) under the mounted training channel that hold the "
+        "LeRobot dataset root(s) (leave empty if the channel root IS the dataset). "
+        "Accepts an os.pathsep-separated list to train on a dataset soup, e.g. "
+        "'TaskA/lerobot:TaskB/lerobot'; each entry is joined against the channel "
+        "root and the result is passed through to finetune.sh --dataset-path, "
+        "which launch_finetune.py splits on os.pathsep again. For a big soup use the "
+        "manifest form '@soup.txt' (one root per line, '#' comments allowed) -- "
+        "SageMaker caps each hyperparameter VALUE at 2500 chars, which a few dozen "
+        "paths already blow past. The manifest itself is resolved under the channel "
+        "root, so it travels with the data in S3.",
     )
     # --- mapped to finetune.sh env vars ---
     parser.add_argument("--max-steps", default="10000")
@@ -52,6 +60,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--episode-sampling-rate", default="0.1")
     parser.add_argument("--use-wandb", default="0")
     parser.add_argument("--dataloader-num-workers", default="4")
+    parser.add_argument("--save-total-limit", default="5")
+    parser.add_argument(
+        "--ds-weights-alpha",
+        default="",
+        help="Power-law exponent for dataset-soup sampling weights (len(ds)**alpha). "
+        "Empty string means unset, which leaves per-dataset mix_ratio values in effect. "
+        "Only meaningful with a multi-dataset --dataset-subdir.",
+    )
+    # Style conditioning; forwarded to finetune.sh as env vars. style-dim 0 is a no-op.
+    parser.add_argument("--style-dim", default="0")
+    parser.add_argument("--style-inject-mode", default="both")
+    parser.add_argument("--style-dropout-prob", default="0.1")
+    parser.add_argument("--style-aux-loss-weight", default="0.1")
     # argparse would otherwise choke on any hyperparameter we didn't declare;
     # keep unknown ones so new knobs don't require editing this file.
     args, unknown = parser.parse_known_args()
@@ -59,8 +80,47 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def read_soup_manifest(manifest: str, channel_root: str) -> list[str]:
+    """Read a newline-separated list of LeRobot roots from a manifest file.
+
+    Looked up under the channel root first (the normal case: the manifest is uploaded
+    to S3 next to the datasets, so it arrives with them), then as an absolute
+    in-container path (a manifest baked into the image or written by a local dry-run).
+    """
+    candidates = [os.path.join(channel_root, manifest), manifest]
+    for path in candidates:
+        if os.path.isfile(path):
+            with open(path) as handle:
+                lines = [line.split("#", 1)[0].strip() for line in handle]
+            entries = [line for line in lines if line]
+            if not entries:
+                raise RuntimeError(f"Dataset soup manifest {path} has no entries.")
+            print(f"[sagemaker_entry] read {len(entries)} dataset roots from {path}", flush=True)
+            return entries
+    raise RuntimeError(
+        f"Dataset soup manifest {manifest!r} not found. Looked at: {candidates}. Upload it "
+        f"under the --s3-dataset prefix (it is then relative to the channel root) or pass an "
+        f"absolute in-container path."
+    )
+
+
 def resolve_dataset_path(dataset_subdir: str) -> str:
-    """The dataset arrives via the SageMaker ``training`` input channel."""
+    """The dataset(s) arrive via the SageMaker ``training`` input channel.
+
+    ``dataset_subdir`` may be:
+
+    * empty -- the channel root itself is the dataset;
+    * a single LeRobot root, or an ``os.pathsep``-separated list of them (a "dataset
+      soup" -- e.g. RoboCasa's ``pretrain_human300``, 300 per-task LeRobot dirs);
+    * ``@<manifest>`` -- a newline-separated list of roots, read from a file resolved
+      under the channel root (or an absolute in-container path). Needed for anything
+      but a tiny soup, because SageMaker rejects hyperparameter values over 2500
+      characters and 300 paths is ~17 KB.
+
+    Each entry is resolved against the channel mount and the entries are re-joined
+    with ``os.pathsep``, which is exactly what ``launch_finetune.py`` splits
+    ``--dataset_path`` on.
+    """
     channel_root = os.environ.get("SM_CHANNEL_TRAINING")
     if channel_root is None:
         raise RuntimeError(
@@ -68,7 +128,29 @@ def resolve_dataset_path(dataset_subdir: str) -> str:
             "input channel (inputs={'training': 's3://...'}) or set the env var for "
             "a local dry-run."
         )
-    return os.path.join(channel_root, dataset_subdir) if dataset_subdir else channel_root
+    dataset_subdir = dataset_subdir.strip()
+    if dataset_subdir.startswith("@"):
+        subdirs = read_soup_manifest(dataset_subdir[1:].strip(), channel_root)
+    else:
+        subdirs = dataset_subdir.split(os.pathsep)
+    subdirs = [part for part in subdirs if part.strip()]
+    if not subdirs:
+        return channel_root
+
+    paths = [os.path.join(channel_root, part.strip()) for part in subdirs]
+    # Fail here rather than deep inside the dataset loader: with a 300-entry soup a
+    # single bad prefix otherwise surfaces as an opaque LeRobot metadata error after
+    # the instance has already been paid for.
+    missing = [path for path in paths if not os.path.isdir(path)]
+    if missing:
+        shown = "\n  ".join(missing[:10])
+        raise RuntimeError(
+            f"{len(missing)}/{len(paths)} dataset dir(s) under {channel_root} do not "
+            f"exist. Check --dataset-subdir against the S3 layout of --s3-dataset "
+            f"(the channel root is the S3 prefix itself, not its parent). First few:\n"
+            f"  {shown}"
+        )
+    return os.pathsep.join(paths)
 
 
 def num_gpus() -> str:
@@ -102,6 +184,15 @@ def main() -> None:
     env["EPISODE_SAMPLING_RATE"] = args.episode_sampling_rate
     env["USE_WANDB"] = args.use_wandb
     env["DATALOADER_NUM_WORKERS"] = args.dataloader_num_workers
+    env["SAVE_TOTAL_LIMIT"] = args.save_total_limit
+    env["STYLE_DIM"] = args.style_dim
+    env["STYLE_INJECT_MODE"] = args.style_inject_mode
+    env["STYLE_DROPOUT_PROB"] = args.style_dropout_prob
+    env["STYLE_AUX_LOSS_WEIGHT"] = args.style_aux_loss_weight
+    # finetune.sh defaults DS_WEIGHTS_ALPHA to empty and only adds the flag when
+    # non-empty, so passing "" here is the same as not setting it.
+    if args.ds_weights_alpha.strip():
+        env["DS_WEIGHTS_ALPHA"] = args.ds_weights_alpha.strip()
     # HF_TOKEN / HF_HOME are injected by the launcher / Dockerfile; the GR00T
     # loader threads HF_TOKEN through transformers_loading_kwargs automatically.
 
@@ -125,8 +216,24 @@ def main() -> None:
         cmd += ["--", *args.extra]
 
     print(f"[sagemaker_entry] repo_dir={repo_dir}", flush=True)
-    print(f"[sagemaker_entry] dataset_path={dataset_path}", flush=True)
+    # A soup can be hundreds of entries; log the count plus a sample instead of one
+    # unreadable line, but keep the single-dataset output identical to before.
+    dataset_entries = dataset_path.split(os.pathsep)
+    if len(dataset_entries) == 1:
+        print(f"[sagemaker_entry] dataset_path={dataset_path}", flush=True)
+    else:
+        print(f"[sagemaker_entry] dataset_path: {len(dataset_entries)} datasets", flush=True)
+        for entry in dataset_entries[:5]:
+            print(f"[sagemaker_entry]   {entry}", flush=True)
+        if len(dataset_entries) > 5:
+            print(f"[sagemaker_entry]   ... and {len(dataset_entries) - 5} more", flush=True)
+    if "DS_WEIGHTS_ALPHA" in env:
+        print(f"[sagemaker_entry] DS_WEIGHTS_ALPHA={env['DS_WEIGHTS_ALPHA']}", flush=True)
     print(f"[sagemaker_entry] output_dir={output_dir} NUM_GPUS={env['NUM_GPUS']}", flush=True)
+    # Real capacity of /opt/ml. On instance-store-backed types (p4d/p4de/p5) SageMaker
+    # mounts local NVMe instead of EBS, so this is usually far larger than the requested
+    # VolumeSizeInGB. GR00T checkpoints are ~34 GB each x save_total_limit.
+    subprocess.run(["df", "-h", "/opt/ml"], check=False)
     print(f"[sagemaker_entry] exec: {' '.join(cmd)}", flush=True)
 
     completed = subprocess.run(cmd, cwd=repo_dir, env=env)

@@ -30,6 +30,7 @@ from gr00t.model.modules.embodiment_conditioned_mlp import (
     CategorySpecificMLP,
     MultiEmbodimentActionEncoder,
 )
+from gr00t.model.modules.style import StyleEncoder, StyleProbe
 
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,51 @@ class Gr00tN1d7ActionHead(nn.Module):
         # State dropout parameters
         self.state_dropout_prob = config.state_dropout_prob
 
+        # Style conditioning. style_dim == 0 builds nothing, leaving the forward pass
+        # identical to a stock N1.7 -- that is the regression guarantee for every
+        # embodiment that does not use style.
+        self.style_dim = getattr(config, "style_dim", 0)
+        self.style_encoder = None
+        self.style_probe = None
+        if self.style_dim > 0:
+            # Both injection sites need the DiT's inner width: adaln_emb is added to the
+            # timestep embedding, and the style token joins the state+action stream, which
+            # the DiT consumes at inner_dim. These happen to be equal by default
+            # (input_embedding_dim=1536, 32 heads x 48 = 1536); assert rather than assume,
+            # because a config that breaks the equality would otherwise fail deep inside
+            # attention with an opaque shape error.
+            dit_inner_dim = self.model.inner_dim
+            if dit_inner_dim != self.input_embedding_dim:
+                raise ValueError(
+                    f"style conditioning requires the DiT inner dim ({dit_inner_dim}) to equal "
+                    f"input_embedding_dim ({self.input_embedding_dim}); adjust "
+                    "diffusion_model_cfg num_attention_heads * attention_head_dim, or split "
+                    "StyleEncoder into two differently-sized projections."
+                )
+            if config.style_inject_mode not in ("adaln", "token", "both"):
+                raise ValueError(
+                    f"style_inject_mode must be 'adaln', 'token' or 'both', got "
+                    f"{config.style_inject_mode!r}"
+                )
+            self.style_encoder = StyleEncoder(
+                style_dim=self.style_dim,
+                embedding_dim=self.input_embedding_dim,
+                hidden_dim=config.style_hidden_dim,
+            )
+            if config.style_aux_loss_weight > 0:
+                self.style_probe = StyleProbe(
+                    input_dim=dit_inner_dim,
+                    hidden_dim=config.style_hidden_dim,
+                    style_dim=self.style_dim,
+                )
+            logger.info(
+                "Style conditioning enabled: dim=%d mode=%s dropout=%.3f aux_weight=%.3f",
+                self.style_dim,
+                config.style_inject_mode,
+                config.style_dropout_prob,
+                config.style_aux_loss_weight,
+            )
+
         # Pin the time-sampling Beta to CPU/fp32 explicitly. The action head can
         # be instantiated under a meta / no_init_weights default-device context
         # (e.g. nested from_pretrained). A Beta built from bare Python floats
@@ -115,15 +161,23 @@ class Gr00tN1d7ActionHead(nn.Module):
         )
         self.num_timestep_buckets = config.num_timestep_buckets
         self.set_trainable_parameters(
-            config.tune_projector, config.tune_diffusion_model, config.tune_vlln
+            config.tune_projector,
+            config.tune_diffusion_model,
+            config.tune_vlln,
+            getattr(config, "tune_style", True),
         )
 
     def set_trainable_parameters(
-        self, tune_projector: bool, tune_diffusion_model: bool, tune_vlln: bool
+        self,
+        tune_projector: bool,
+        tune_diffusion_model: bool,
+        tune_vlln: bool,
+        tune_style: bool = True,
     ):
         self.tune_projector = tune_projector
         self.tune_diffusion_model = tune_diffusion_model
         self.tune_vlln = tune_vlln
+        self.tune_style = tune_style
         for p in self.parameters():
             p.requires_grad = True
         if not tune_projector:
@@ -137,9 +191,17 @@ class Gr00tN1d7ActionHead(nn.Module):
         if not tune_vlln:
             self.vlln.requires_grad_(False)
             self.vl_self_attention.requires_grad_(False)
+        # The style modules are siblings of self.model, so freezing the diffusion model
+        # does not touch them: style can be trained against a frozen DiT and vice versa.
+        if not tune_style:
+            if self.style_encoder is not None:
+                self.style_encoder.requires_grad_(False)
+            if self.style_probe is not None:
+                self.style_probe.requires_grad_(False)
         logger.debug(f"Tune action head projector: {self.tune_projector}")
         logger.debug(f"Tune action head diffusion model: {self.tune_diffusion_model}")
         logger.debug(f"Tune action head vlln: {self.tune_vlln}")
+        logger.debug(f"Tune action head style: {self.tune_style}")
         # Check if any parameters are still trainable. If not, log a warning.
         if not tune_projector and not tune_diffusion_model and not tune_vlln:
             for name, p in self.named_parameters():
@@ -166,11 +228,132 @@ class Gr00tN1d7ActionHead(nn.Module):
             if not self.tune_vlln:
                 self.vlln.eval()
                 self.vl_self_attention.eval()
+            if not self.tune_style:
+                if self.style_encoder is not None:
+                    self.style_encoder.eval()
+                if self.style_probe is not None:
+                    self.style_probe.eval()
 
     def sample_time(self, batch_size, device, dtype):
         sample = self.beta_dist.sample([batch_size]).to(device, dtype=dtype)
         sample = (1 - sample) * self.config.noise_s
         return sample
+
+    def _style_conditioning(
+        self,
+        action_input: BatchFeature,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        force_null: bool = False,
+    ) -> Tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Build the style conditioning tensors for one forward pass.
+
+        Args:
+            force_null: replace every sample's style with the learned null embedding. This
+                is how the unconditional branch of classifier-free guidance is evaluated at
+                inference.
+
+        Returns:
+            (extra_temb, style_token, drop_mask):
+              * extra_temb: (B, input_embedding_dim) added to the DiT timestep embedding,
+                or None when the injection mode excludes AdaLN.
+              * style_token: (B, 1, input_embedding_dim) to prepend to the token stream,
+                or None when the injection mode excludes the token.
+              * drop_mask: (B,) bool, True where the null embedding was substituted.
+            All None when style conditioning is disabled.
+        """
+        if self.style_encoder is None:
+            return None, None, None
+
+        style = action_input.get("style")
+        if style is None:
+            raise ValueError(
+                "style conditioning is enabled but the batch has no 'style' key. Check that "
+                "the processor was built with a matching style_dim and that the embodiment "
+                "declares a 'style' ModalityConfig."
+            )
+        style = style.to(device=device, dtype=dtype)
+        if style.ndim == 3:
+            # (B, T, style_dim) -> (B, style_dim); style is constant within an episode.
+            style = style[:, 0]
+
+        if force_null:
+            drop_mask = torch.ones(batch_size, dtype=torch.bool, device=device)
+        elif self.training and self.config.style_dropout_prob > 0:
+            # Classifier-free guidance dropout. Without this there is no unconditional
+            # branch, and CFG at inference is not merely weak but impossible.
+            drop_mask = (
+                torch.rand(batch_size, device=device) < self.config.style_dropout_prob
+            )
+        else:
+            drop_mask = torch.zeros(batch_size, dtype=torch.bool, device=device)
+
+        adaln_emb, token_emb = self.style_encoder(style, drop_mask)
+
+        mode = self.config.style_inject_mode
+        extra_temb = adaln_emb if mode in ("adaln", "both") else None
+        style_token = token_emb[:, None] if mode in ("token", "both") else None
+        return extra_temb, style_token, drop_mask
+
+    def _style_aux_loss(
+        self,
+        last_hidden_state: torch.Tensor,
+        action_input: BatchFeature,
+        drop_mask: torch.Tensor,
+        action_horizon: int,
+    ) -> dict[str, torch.Tensor]:
+        """Auxiliary style-reconstruction loss over the DiT's final hidden states.
+
+        Acts as an anti-collapse regularizer (the head is penalized for producing hidden
+        states that carry no style information) and as an interpretability probe.
+
+        Only the samples that actually received the style code contribute: asking the model
+        to reconstruct style it was never given would just train the probe to predict the
+        dataset marginal, which is not the quantity of interest.
+
+        One-hot groups declared by ``style_onehot_groups`` are scored with cross-entropy;
+        the remaining trailing dimensions with MSE. The two are returned separately as well
+        as summed -- pooling them hides the case where a categorical dimension is
+        independently recoverable from the observation and so reconstructs for free.
+        """
+        losses: dict[str, torch.Tensor] = {}
+        keep = ~drop_mask
+        n_keep = int(keep.sum())
+        zero = last_hidden_state.new_zeros(())
+        if n_keep == 0:
+            # Every sample in this batch was dropped (possible at small batch sizes).
+            # Return zeros rather than dividing by zero; the action loss is unaffected.
+            return {"style_aux_loss": zero, "style_cat_loss": zero, "style_reg_loss": zero}
+
+        style = action_input.get("style")
+        style = style.to(device=last_hidden_state.device, dtype=last_hidden_state.dtype)
+        if style.ndim == 3:
+            style = style[:, 0]
+
+        # Pool over the action tokens only: the state and style tokens sit at the front and
+        # carry no per-step motion information.
+        pooled = last_hidden_state[keep][:, -action_horizon:].mean(dim=1)
+        pred = self.style_probe(pooled)
+        target = style[keep]
+
+        cat_loss = zero
+        offset = 0
+        for group_size in self.config.style_onehot_groups:
+            group_pred = pred[:, offset : offset + group_size]
+            group_target = target[:, offset : offset + group_size].argmax(dim=-1)
+            cat_loss = cat_loss + F.cross_entropy(group_pred.float(), group_target)
+            offset += group_size
+
+        if offset < self.style_dim:
+            reg_loss = F.mse_loss(pred[:, offset:].float(), target[:, offset:].float())
+        else:
+            reg_loss = zero
+
+        losses["style_cat_loss"] = cat_loss
+        losses["style_reg_loss"] = reg_loss
+        losses["style_aux_loss"] = cat_loss + reg_loss
+        return losses
 
     def process_backbone_output(self, backbone_output: BatchFeature) -> BatchFeature:
         backbone_features = backbone_output["backbone_features"]
@@ -248,10 +431,20 @@ class Gr00tN1d7ActionHead(nn.Module):
         sa_embs = torch.cat((state_features, action_features), dim=1)
         vl_attn_mask = backbone_output.backbone_attention_mask
 
+        # Style conditioning, with classifier-free-guidance dropout onto a learned null.
+        extra_temb, style_token, style_drop_mask = self._style_conditioning(
+            action_input, actions.shape[0], device, sa_embs.dtype
+        )
+        if style_token is not None:
+            # Prepend, never append: the action slice below is taken from the tail, and the
+            # token stream is passed with attention_mask=None so no mask bookkeeping is
+            # needed.
+            sa_embs = torch.cat((style_token.to(sa_embs.dtype), sa_embs), dim=1)
+
         if self.config.use_alternate_vl_dit:
             image_mask = backbone_output.image_mask
             backbone_attention_mask = backbone_output.backbone_attention_mask
-            model_output, _ = self.model(
+            model_output, all_hidden_states = self.model(
                 hidden_states=sa_embs,
                 encoder_hidden_states=vl_embeds,
                 encoder_attention_mask=vl_attn_mask,
@@ -259,14 +452,16 @@ class Gr00tN1d7ActionHead(nn.Module):
                 return_all_hidden_states=True,
                 image_mask=image_mask,
                 backbone_attention_mask=backbone_attention_mask,
+                extra_temb=extra_temb,
             )
         else:
-            model_output, _ = self.model(
+            model_output, all_hidden_states = self.model(
                 hidden_states=sa_embs,
                 encoder_hidden_states=vl_embeds,
                 encoder_attention_mask=vl_attn_mask,
                 timestep=t_discretized,
                 return_all_hidden_states=True,
+                extra_temb=extra_temb,
             )
 
         pred = self.action_decoder(model_output, embodiment_id)
@@ -277,13 +472,29 @@ class Gr00tN1d7ActionHead(nn.Module):
         action_loss = F.mse_loss(pred_actions, velocity, reduction="none") * action_mask
         loss = action_loss.sum() / (action_mask.sum() + 1e-6)
 
-        return {
+        outputs = {
             "loss": loss,
             "action_loss": action_loss,
             "action_mask": action_mask,
             "backbone_features": vl_embeds,
             "state_features": state_features,
         }
+
+        if self.style_probe is not None:
+            style_losses = self._style_aux_loss(
+                all_hidden_states[-1],
+                action_input,
+                style_drop_mask,
+                action_horizon=actions.shape[1],
+            )
+            outputs.update(style_losses)
+            outputs["loss"] = loss + self.config.style_aux_loss_weight * (
+                style_losses["style_aux_loss"]
+            )
+        if style_drop_mask is not None:
+            outputs["style_drop_frac"] = style_drop_mask.to(loss.dtype).mean()
+
+        return outputs
 
     def _encode_features(
         self, backbone_output: BatchFeature, action_input: BatchFeature
@@ -393,6 +604,43 @@ class Gr00tN1d7ActionHead(nn.Module):
                 :,
             ] = ramp[None, :, None].to(device)
 
+        # Style conditioning and classifier-free guidance. The style embeddings do not
+        # depend on the flow timestep, so both branches are built once outside the loop.
+        # The backbone has already run and style never touches it.
+        style_guidance_scale = float((options or {}).get("style_guidance_scale", 1.0))
+        cond_temb, cond_token, _ = self._style_conditioning(
+            action_input, batch_size, device, vl_embeds.dtype
+        )
+        use_cfg = self.style_encoder is not None and style_guidance_scale != 1.0
+        if use_cfg:
+            null_temb, null_token, _ = self._style_conditioning(
+                action_input, batch_size, device, vl_embeds.dtype, force_null=True
+            )
+
+        def run_dit(timesteps_tensor, action_features, extra_temb, style_token):
+            """One DiT + decoder pass, returning the predicted velocity."""
+            sa_embs = torch.cat((state_features, action_features), dim=1)
+            if style_token is not None:
+                sa_embs = torch.cat((style_token.to(sa_embs.dtype), sa_embs), dim=1)
+            if self.config.use_alternate_vl_dit:
+                model_output = self.model(
+                    hidden_states=sa_embs,
+                    encoder_hidden_states=vl_embeds,
+                    timestep=timesteps_tensor,
+                    image_mask=backbone_output.image_mask,
+                    backbone_attention_mask=backbone_output.backbone_attention_mask,
+                    extra_temb=extra_temb,
+                )
+            else:
+                model_output = self.model(
+                    hidden_states=sa_embs,
+                    encoder_hidden_states=vl_embeds,
+                    timestep=timesteps_tensor,
+                    extra_temb=extra_temb,
+                )
+            pred = self.action_decoder(model_output, embodiment_id)
+            return pred[:, -self.action_horizon :]
+
         # Run denoising steps.
         for t in range(self.num_inference_timesteps):
             t_cont = t / float(self.num_inference_timesteps)  # e.g. goes 0, 1/N, 2/N, ...
@@ -409,27 +657,16 @@ class Gr00tN1d7ActionHead(nn.Module):
                 pos_embs = self.position_embedding(pos_ids).unsqueeze(0)
                 action_features = action_features + pos_embs
 
-            # Join vision, language, state and action embedding along sequence dimension.
-            sa_embs = torch.cat((state_features, action_features), dim=1)
-
-            # Run model forward.
-            if self.config.use_alternate_vl_dit:
-                model_output = self.model(
-                    hidden_states=sa_embs,
-                    encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
-                    image_mask=backbone_output.image_mask,
-                    backbone_attention_mask=backbone_output.backbone_attention_mask,
+            pred_velocity = run_dit(timesteps_tensor, action_features, cond_temb, cond_token)
+            if use_cfg:
+                # Two sequential passes rather than batch doubling: same FLOPs, but avoids
+                # duplicating the (B, S, backbone_dim) vl_embeds, which dominate memory.
+                uncond_velocity = run_dit(
+                    timesteps_tensor, action_features, null_temb, null_token
                 )
-            else:
-                model_output = self.model(
-                    hidden_states=sa_embs,
-                    encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
+                pred_velocity = uncond_velocity + style_guidance_scale * (
+                    pred_velocity - uncond_velocity
                 )
-            pred = self.action_decoder(model_output, embodiment_id)
-
-            pred_velocity = pred[:, -self.action_horizon :]
 
             # Update actions using euler integration.
             actions = actions + dt * pred_velocity * vel_strength

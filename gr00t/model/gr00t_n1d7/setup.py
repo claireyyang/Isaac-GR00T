@@ -86,7 +86,18 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 tune_projector=self.config.model.tune_projector,
                 tune_diffusion_model=self.config.model.tune_diffusion_model,
                 tune_vlln=self.config.model.tune_vlln,
+                tune_style=self.config.model.tune_style,
                 state_dropout_prob=self.config.model.state_dropout_prob,
+                # Style conditioning must be passed explicitly: a base checkpoint
+                # serializes style_dim=0, so without these overrides the style modules
+                # would never be constructed and --style-dim would be silently ignored.
+                style_dim=self.config.model.style_dim,
+                style_keys=self.config.model.style_keys,
+                style_onehot_groups=self.config.model.style_onehot_groups,
+                style_hidden_dim=self.config.model.style_hidden_dim,
+                style_inject_mode=self.config.model.style_inject_mode,
+                style_dropout_prob=self.config.model.style_dropout_prob,
+                style_aux_loss_weight=self.config.model.style_aux_loss_weight,
                 backbone_trainable_params_fp32=self.config.model.backbone_trainable_params_fp32,
                 load_bf16=self.config.model.load_bf16,
                 transformers_loading_kwargs=self.transformers_loading_kwargs,
@@ -103,9 +114,28 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     )
                 logging.info("mask_token not in checkpoint - initialized")
 
+            # Parameters that are expected to be absent from a base checkpoint because they
+            # are added by this finetune. Their own __init__ already sets the intended
+            # initialization (the style projections are deliberately zero-init so the style
+            # path starts as a no-op), so they only need to be exempted from the strict
+            # missing-key check below.
+            NEWLY_INITIALIZED_KEY_SUBSTRINGS = ("mask_token", "style_encoder", "style_probe")
+            style_missing = [k for k in missing_keys if "style_" in k]
+            if style_missing:
+                logging.info(
+                    "Style conditioning parameters not in checkpoint - freshly initialized "
+                    "(%d tensors, e.g. %s)",
+                    len(style_missing),
+                    style_missing[:3],
+                )
+
             unexpected_keys = loading_info.get("unexpected_keys", [])
             mismatched_keys = loading_info.get("mismatched_keys", [])
-            other_missing = [k for k in missing_keys if "mask_token" not in k]
+            other_missing = [
+                k
+                for k in missing_keys
+                if not any(s in k for s in NEWLY_INITIALIZED_KEY_SUBSTRINGS)
+            ]
             errors = []
             if other_missing:
                 errors.append(f"Missing keys ({len(other_missing)}): {other_missing}")
@@ -180,6 +210,9 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 exclude_state=self.model_config.exclude_state,
                 state_dropout_prob=self.model_config.state_dropout_prob,
                 use_mean_std=self.model_config.use_mean_std,
+                # Style conditioning
+                style_dim=self.model_config.style_dim,
+                style_keys=self.model_config.style_keys,
                 **self.transformers_loading_kwargs,
             )
         else:
@@ -209,6 +242,9 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 exclude_state=self.model_config.exclude_state,
                 state_dropout_prob=self.model_config.state_dropout_prob,
                 use_mean_std=self.model_config.use_mean_std,
+                # Style conditioning
+                style_dim=self.model_config.style_dim,
+                style_keys=self.model_config.style_keys,
                 transformers_loading_kwargs=self.transformers_loading_kwargs,
             )
 

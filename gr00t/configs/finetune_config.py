@@ -63,6 +63,32 @@ class FinetuneConfig:
     Dropout probability applied to state inputs for regularization during training.
     """
 
+    tune_style: bool = True
+    """If True, fine-tune the style conditioning modules (encoder, learned null embedding,
+    and auxiliary probe). These are siblings of the diffusion model, so they can be trained
+    against a frozen DiT and vice versa. No effect when style_dim is 0."""
+
+    # --- Style Conditioning ---
+    style_dim: int = 0
+    """Width of the per-episode style vector injected into the action head. 0 (default)
+    disables style conditioning entirely, leaving the forward pass identical to stock
+    N1.7. Set to 3 for the [is_left, is_right, speed_norm] layout produced by
+    examples/G1Dex3/g1_dex3_style_modality_config.py."""
+
+    style_inject_mode: str = "both"
+    """Where the style embedding enters the DiT: "adaln" (added to the timestep embedding,
+    modulating every block), "token" (prepended to the state+action stream so each action
+    token attends to it independently), or "both"."""
+
+    style_dropout_prob: float = 0.1
+    """Probability of replacing the style embedding with the learned null embedding during
+    training. Required for classifier-free guidance at inference: with 0 there is no
+    unconditional branch to guide away from."""
+
+    style_aux_loss_weight: float = 0.1
+    """Weight of the auxiliary style-reconstruction loss, an anti-collapse regularizer and
+    interpretability probe. 0 disables the probe."""
+
     # --- Data Augmentation ---
     random_rotation_angle: int | None = None
     """Maximum rotation angle (in degrees) for random rotation augmentation of input images."""

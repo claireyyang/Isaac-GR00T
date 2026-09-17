@@ -113,6 +113,7 @@ class Gr00tN1d7Config(PretrainedConfig):
     tune_projector: bool = True
     tune_diffusion_model: bool = True
     tune_vlln: bool = True
+    tune_style: bool = True
 
     # State augmentation parameters
     state_dropout_prob: float = 0.8  # State dropout probability
@@ -121,6 +122,36 @@ class Gr00tN1d7Config(PretrainedConfig):
 
     # Multi-embodiment parameters
     max_num_embodiments: int = 32
+
+    # ----------------------------------------------------------------------------------
+    # Style conditioning (gesture-derived motion-quality vector injected into the head)
+    #
+    # style_dim == 0 disables the whole feature: no style modules are constructed and the
+    # forward pass is identical to a stock N1.7. Every released checkpoint keeps this 0.
+    # ----------------------------------------------------------------------------------
+    style_dim: int = 0
+    """Width of the style vector. 0 disables style conditioning entirely."""
+    style_keys: list[str] = field(default_factory=lambda: ["hand", "speed"])
+    """Dataset style keys, in concatenation order. Widths must sum to style_dim."""
+    style_onehot_groups: list[int] = field(default_factory=lambda: [2])
+    """Sizes of the leading one-hot groups in the style vector; trailing dims are treated
+    as regression targets by the auxiliary reconstruction probe. [2] means dims 0:2 are a
+    2-way categorical (hand) and dim 2 onward are continuous (speed)."""
+    style_hidden_dim: int = 512
+    """Hidden width of the style encoder trunk and the auxiliary probe."""
+    style_inject_mode: str = "both"
+    """Where the style embedding enters the DiT: "adaln" adds it to the timestep embedding
+    (modulating every block's AdaLN plus the output shift/scale), "token" prepends a style
+    token to the state+action stream so each action token can attend to it independently,
+    "both" does both. AdaLN alone applies identical modulation to every token and so
+    cannot re-ground per region; the token is what provides that."""
+    style_dropout_prob: float = 0.1
+    """Probability of replacing the style embedding with the learned null embedding during
+    training. This is what makes classifier-free guidance possible at inference -- with 0
+    there is no unconditional branch to guide away from."""
+    style_aux_loss_weight: float = 0.1
+    """Weight of the auxiliary style-reconstruction loss (anti-collapse regularizer and
+    interpretability probe). 0 disables the probe entirely."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
